@@ -305,9 +305,16 @@ bool inventory_init(struct inventory *inv, const struct options *o)
     json_object_object_add(inv->software, "libraries", libraries);
     json_object_object_add(inv->software, "clock_ticks_per_second",
                            json_object_new_int64(sysconf(_SC_CLK_TCK)));
-    struct reading mem = read_number("/proc/sys/kernel/perf_event_paranoid");
+    json_object *paranoid = read_kernel_text("/proc/sys/kernel/perf_event_paranoid");
+    int64_t policy;
     json_object_object_add(inv->software, "perf_event_paranoid",
-                           mem.status == AVAILABLE ? json_object_new_uint64(mem.value) : NULL);
+        paranoid && parse_i64(json_object_get_string(paranoid), &policy) ? json_object_new_int64(policy) : NULL);
+    json_object_put(paranoid);
+    json_object_object_add(inv->software, "boot_id", read_kernel_text("/proc/sys/kernel/random/boot_id"));
+    json_object_object_add(inv->software, "online_cpus", read_kernel_text("/sys/devices/system/cpu/online"));
+    json_object_object_add(inv->software, "cpuidle_driver", read_kernel_text("/sys/devices/system/cpu/cpuidle/current_driver"));
+    json_object_object_add(inv->software, "compiler", json_object_new_string(__VERSION__));
+    json_object_object_add(inv->software, "page_bytes", json_object_new_int64(sysconf(_SC_PAGESIZE)));
     json_object_object_add(inv->software, "mem_available_for_run_bytes",
                            json_object_new_uint64(available_memory()));
     discover_wayland(inv, o);
@@ -426,6 +433,7 @@ json_object *schema_json(const struct inventory *inv)
 {
     json_object *obj = json_object_new_object(), *metrics = json_object_new_array();
     json_object_object_add(obj, "metrics", metrics);
+    json_object_object_add(obj, "format_version", json_object_new_int(WB_FORMAT_VERSION));
     json_object_object_add(obj, "missing_value", json_object_new_string("empty CSV cell"));
     json_object_object_add(obj, "clock", json_object_new_string("CLOCK_MONOTONIC / ns"));
     for (size_t i = 0; i < inv->count; ++i) {

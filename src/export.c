@@ -45,7 +45,7 @@ static int export_metrics(const char *dir, struct identity id, const struct inve
 {
     FILE *f = open_csv(dir, "metrics.csv");
     if (!f) return -1;
-    fputs("run_id,scenario_id,repetition_id,timestamp_ns,group,device_id,collector,metric,unit,value,status\n", f);
+    fputs("run_id,scenario_id,repetition_id,timestamp_ns,group,device_id,collector,metric,unit,value,status,source_read_begin_ns,source_read_end_ns\n", f);
     if (o->calibration == CAL_CONTROL || o->calibration == CAL_EMPTY)
         return close_csv(f) ? 0 : -1;
     for (size_t sample = 0; sample < buffer->count && !ferror(f); ++sample) {
@@ -65,7 +65,11 @@ static int export_metrics(const char *dir, struct identity id, const struct inve
                 fprintf(f, ",%s,", field->unit);
                 const struct reading *r = &values[c->offset + j];
                 reading_value(f, r, unit_signed(field->unit));
-                fprintf(f, ",%s\n", status_name(r->status));
+                fprintf(f, ",%s,", status_name(r->status));
+                const struct source_time *at = &buffer->times[sample * inv->count + i];
+                if (at->begin_ns) fprintf(f, "%" PRIu64 ",%" PRIu64, at->begin_ns, at->end_ns);
+                else fputc(',', f);
+                fputc('\n', f);
             }
         }
     }
@@ -81,11 +85,6 @@ static size_t index_of(const struct inventory *inv, const char *device, const ch
             if (!strcmp(c->fields[j].name, name)) return c->offset + j;
     }
     return SIZE_MAX;
-}
-
-static uint64_t tv_ns(struct timeval t)
-{
-    return (uint64_t)t.tv_sec * NS_PER_SEC + (uint64_t)t.tv_usec * 1000;
 }
 
 static void percent(FILE *f, uint64_t delta, uint64_t span)
@@ -123,6 +122,58 @@ static void uss(FILE *f, const struct reading *values, size_t clean, size_t dirt
         fprintf(f, "%" PRIu64, values[clean].value + values[dirty].value);
 }
 
+static const struct { enum resource_field field; const char *name; } resource_fields[] = {
+    {RES_USER, "cpu_user_ticks"}, {RES_SYSTEM, "cpu_system_ticks"},
+    {RES_RSS, "rss_bytes"}, {RES_PSS, "pss_bytes"}, {RES_USS, "uss_bytes"},
+    {RES_VSS, "vss_bytes"}, {RES_PEAK, "peak_rss_bytes"}, {RES_THREADS, "threads"},
+    {RES_FDS, "open_fds"}, {RES_READ, "read_bytes"}, {RES_WRITE, "write_bytes"},
+    {RES_VOLUNTARY, "voluntary_switches"}, {RES_INVOLUNTARY, "involuntary_switches"},
+    {RES_MINOR, "minor_faults"}, {RES_MAJOR, "major_faults"}
+};
+
+static struct reading sum_ticks(const struct reading *user, const struct reading *system)
+{
+    if (user->status != AVAILABLE || system->status != AVAILABLE ||
+        user->value > UINT64_MAX - system->value)
+        return (struct reading){0, NOT_TESTED};
+    return (struct reading){user->value + system->value, AVAILABLE};
+}
+
+static uint64_t elapsed_ns(uint64_t a, uint64_t b)
+{
+    return a > b && b ? a - b : 0;
+}
+
+static void frame_cpu_percent(FILE *f, const struct process_frame *before,
+                              const struct process_frame *after, long ticks)
+{
+    struct reading a = sum_ticks(&after->readings[RES_USER], &after->readings[RES_SYSTEM]);
+    struct reading b = sum_ticks(&before->readings[RES_USER], &before->readings[RES_SYSTEM]);
+    cpu_ticks_percent(f, &b, &a, elapsed_ns(after->cpu_timestamp, before->cpu_timestamp), ticks);
+}
+
+static uint64_t read_end(const struct inventory *inv, const struct result_buffer *buffer,
+                         size_t sample, size_t index)
+{
+    for (size_t i = 0; i < inv->count; ++i) {
+        const struct collector *c = &inv->sources[i];
+        if (index >= c->offset && index - c->offset < c->count)
+            return buffer->times[sample * inv->count + i].end_ns;
+    }
+    return 0;
+}
+
+static void frame_csv(FILE *f, const struct process_frame *frame, bool workload)
+{
+    fputc(',', f);
+    if (frame->cpu_timestamp) fprintf(f, "%" PRIu64, frame->cpu_timestamp);
+    for (size_t j = 0; j < ARRAY_LEN(resource_fields); ++j) {
+        if (workload && resource_fields[j].field >= RES_RSS && resource_fields[j].field <= RES_USS) continue;
+        fputc(',', f);
+        reading_value(f, &frame->readings[resource_fields[j].field], false);
+    }
+}
+
 static int export_main(const char *dir, struct identity id, const struct inventory *inv,
                        const struct result_buffer *buffer)
 {
@@ -136,7 +187,18 @@ static int export_main(const char *dir, struct identity id, const struct invento
           "benchmark_rss_bytes,benchmark_pss_bytes,benchmark_uss_bytes,benchmark_read_bytes,"
           "benchmark_write_bytes,compositor_cpu_percent,compositor_rss_bytes,compositor_pss_bytes,"
           "compositor_uss_bytes,workload_rss_bytes,workload_pss_bytes,workload_uss_bytes,"
-          "workload_cpu_percent\n", f);
+          "workload_cpu_percent,benchmark_cpu_timestamp_ns,benchmark_vss_bytes,benchmark_peak_rss_bytes,"
+          "benchmark_threads,benchmark_open_fds,benchmark_read_calls,benchmark_write_calls,"
+          "parent_cpu_percent,compositor_cpu_timestamp_ns", f);
+    static const char *const roles[] = {"parent", "workload"};
+    for (size_t r = 0; r < ARRAY_LEN(roles); ++r) {
+        fprintf(f, ",%s_cpu_timestamp_ns", roles[r]);
+        for (size_t j = 0; j < ARRAY_LEN(resource_fields); ++j) {
+            if (r == 1 && resource_fields[j].field >= RES_RSS && resource_fields[j].field <= RES_USS) continue;
+            fprintf(f, ",%s_%s", roles[r], resource_fields[j].name);
+        }
+    }
+    fputc('\n', f);
     size_t cpu = index_of(inv, "cpu", "system_cpu_user_ticks");
     size_t mem = index_of(inv, "system", "mem_available_bytes");
     size_t rss = index_of(inv, "benchmark", "rss_bytes");
@@ -144,6 +206,9 @@ static int export_main(const char *dir, struct identity id, const struct invento
     size_t clean = index_of(inv, "benchmark", "private_clean_bytes");
     size_t dirty = index_of(inv, "benchmark", "private_dirty_bytes");
     size_t read = index_of(inv, "benchmark", "read_bytes");
+    const size_t extra[] = {index_of(inv, "benchmark", "vss_bytes"),
+        index_of(inv, "benchmark", "peak_rss_bytes"), index_of(inv, "benchmark", "threads"),
+        SIZE_MAX, index_of(inv, "benchmark", "read_calls"), index_of(inv, "benchmark", "write_calls")};
     size_t write = index_of(inv, "benchmark", "write_bytes");
     size_t comp_cpu = index_of(inv, "compositor", "cpu_user_ticks");
     size_t comp_rss = index_of(inv, "compositor", "rss_bytes");
@@ -160,13 +225,13 @@ static int export_main(const char *dir, struct identity id, const struct invento
                    p->elapsed, p->scheduled, p->timestamp > p->scheduled ?
                    p->timestamp - p->scheduled : 0, p->missed, p->collection, buffer->bytes);
         if (p->usage_available)
-            fprintf(f, "%" PRIu64 ",%" PRIu64 ",", tv_ns(p->usage.ru_utime), tv_ns(p->usage.ru_stime));
+            fprintf(f, "%" PRIu64 ",%" PRIu64 ",", timeval_ns(p->usage.ru_utime), timeval_ns(p->usage.ru_stime));
         else fputs(",,", f);
         if (i && p->usage_available && buffer->points[i - 1].usage_available) {
             const struct rusage *prev = &buffer->points[i - 1].usage;
-            uint64_t a = tv_ns(p->usage.ru_utime) + tv_ns(p->usage.ru_stime);
-            uint64_t b = tv_ns(prev->ru_utime) + tv_ns(prev->ru_stime);
-            if (a >= b) percent(f, a - b, p->elapsed);
+            uint64_t a = timeval_ns(p->usage.ru_utime) + timeval_ns(p->usage.ru_stime);
+            uint64_t b = timeval_ns(prev->ru_utime) + timeval_ns(prev->ru_stime);
+            if (a >= b) percent(f, a - b, elapsed_ns(p->usage_timestamp, buffer->points[i - 1].usage_timestamp));
         }
         if (p->usage_available)
             fprintf(f, ",%ld,%ld,%ld,%ld,", p->usage.ru_minflt, p->usage.ru_majflt,
@@ -185,12 +250,11 @@ static int export_main(const char *dir, struct identity id, const struct invento
         fputc(',', f);
         if (write != SIZE_MAX) reading_value(f, &now[write], false);
         fputc(',', f);
-        if (before && comp_cpu != SIZE_MAX &&
-            now[comp_cpu].status == AVAILABLE && now[comp_cpu + 1].status == AVAILABLE &&
-            before[comp_cpu].status == AVAILABLE && before[comp_cpu + 1].status == AVAILABLE) {
-            struct reading a = {now[comp_cpu].value + now[comp_cpu + 1].value, AVAILABLE};
-            struct reading b = {before[comp_cpu].value + before[comp_cpu + 1].value, AVAILABLE};
-            cpu_ticks_percent(f, &b, &a, p->elapsed, ticks);
+        uint64_t comp_stamp = comp_cpu != SIZE_MAX ? read_end(inv, buffer, i, comp_cpu) : 0;
+        if (before && comp_cpu != SIZE_MAX) {
+            struct reading a = sum_ticks(&now[comp_cpu], &now[comp_cpu + 1]);
+            struct reading b = sum_ticks(&before[comp_cpu], &before[comp_cpu + 1]);
+            cpu_ticks_percent(f, &b, &a, elapsed_ns(comp_stamp, read_end(inv, buffer, i - 1, comp_cpu)), ticks);
         }
         fputc(',', f);
         if (comp_rss != SIZE_MAX) reading_value(f, &now[comp_rss], false);
@@ -198,14 +262,26 @@ static int export_main(const char *dir, struct identity id, const struct invento
         if (comp_pss != SIZE_MAX) reading_value(f, &now[comp_pss], false);
         fputc(',', f);
         uss(f, now, comp_clean, comp_dirty);
-        const struct reading *workload[] = {&p->workload_rss, &p->workload_pss, &p->workload_uss};
-        for (size_t j = 0; j < ARRAY_LEN(workload); ++j) {
+        const enum resource_field wm[] = {RES_RSS, RES_PSS, RES_USS};
+        for (size_t j = 0; j < ARRAY_LEN(wm); ++j) {
             fputc(',', f);
-            reading_value(f, workload[j], false);
+            reading_value(f, &p->workload.readings[wm[j]], false);
         }
         fputc(',', f);
-        if (i) cpu_ticks_percent(f, &buffer->points[i - 1].workload_cpu_ticks,
-                                 &p->workload_cpu_ticks, p->elapsed, ticks);
+        if (i) frame_cpu_percent(f, &buffer->points[i - 1].workload, &p->workload, ticks);
+        fputc(',', f);
+        if (p->usage_available) fprintf(f, "%" PRIu64, p->usage_timestamp);
+        for (size_t j = 0; j < ARRAY_LEN(extra); ++j) {
+            fputc(',', f);
+            if (j == 3) reading_value(f, &p->benchmark_fds, false);
+            else if (extra[j] != SIZE_MAX) reading_value(f, &now[extra[j]], false);
+        }
+        fputc(',', f);
+        if (i) frame_cpu_percent(f, &buffer->points[i - 1].parent, &p->parent, ticks);
+        fputc(',', f);
+        if (comp_stamp) fprintf(f, "%" PRIu64, comp_stamp);
+        frame_csv(f, &p->parent, false);
+        frame_csv(f, &p->workload, true);
         fputc('\n', f);
     }
     return close_csv(f) ? 0 : -1;

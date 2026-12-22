@@ -2,6 +2,8 @@
 #include "trace.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,9 @@ static void usage(FILE *f)
           "    [--config FILE] [--output DIRECTORY]\n"
           "  waybench baseline [--tty] [параметры измерения]\n"
           "  waybench calibrate [параметры измерения]\n"
+          "    [--profile-scope thread|system] [--trace-buffer-kib KIB] [--trace-ring-pages N]\n"
+          "    [--workload-memory-mib MIB] [--max-temp-c C]\n"
+          "  waybench resume RESULT-DIRECTORY\n"
           "  waybench validate ARCHIVE | export RESULT-DIRECTORY\n", f);
 }
 
@@ -44,6 +49,11 @@ static bool parse_mode(const char *arg, enum mode *mode)
 static bool set_option(struct options *o, const char *key, const char *value)
 {
     if (!strcmp(key, "mode")) return parse_mode(value, &o->mode);
+    if (!strcmp(key, "profile-scope")) {
+        if (strcmp(value, "system") && strcmp(value, "thread")) return false;
+        o->system_profile = !strcmp(value, "system");
+        return true;
+    }
     if (!strcmp(key, "profile")) return copy_arg(o->profile, sizeof(o->profile), value);
     if (!strcmp(key, "scenario")) {
         o->all = false;
@@ -60,6 +70,13 @@ static bool set_option(struct options *o, const char *key, const char *value)
     else if (!strcmp(key, "cooldown") && n <= 3600) o->cooldown = n * NS_PER_SEC;
     else if (!strcmp(key, "repeat") && n >= 1 && n <= 100) o->repeat = (unsigned)n;
     else if (!strcmp(key, "memory-mib") && n >= 16 && n <= SIZE_MAX / MIB) o->memory = n * MIB;
+    else if (!strcmp(key, "workload-memory-mib") && n >= 1 && n <= SIZE_MAX / MIB)
+        o->workload_memory = n * MIB;
+    else if (!strcmp(key, "trace-buffer-kib") && n >= 1 && n <= 64 * 1024)
+        o->trace_bytes = n * 1024;
+    else if (!strcmp(key, "trace-ring-pages") && n && n <= 1024 && !(n & (n - 1)))
+        o->trace_pages = (unsigned)n;
+    else if (!strcmp(key, "max-temp-c") && n >= 1 && n <= 100) o->max_temp_mc = n * 1000;
     else if (!strcmp(key, "max-output-mib") && n >= 1 && n <= 65536) o->output_limit = n * MIB;
     else return false;
     return true;
@@ -126,7 +143,7 @@ static bool command_options(struct options *o, int argc, char **argv)
         }
     }
     if (all && scenario) return false;
-    if (o->mode != DEEP && o->profile[0]) return false;
+    if (o->mode != DEEP && (o->profile[0] || o->system_profile)) return false;
     if (o->mode == DEEP) {
         if (!o->profile[0]) strcpy(o->profile, "cpu");
         if (strcmp(o->profile, "cpu") && strcmp(o->profile, "scheduler") && strcmp(o->profile, "drm"))
@@ -144,11 +161,20 @@ static int doctor(struct inventory *inv, const struct options *o)
     static const char *const names[] = {"cpu", "scheduler", "drm"};
     for (size_t i = 0; i < ARRAY_LEN(names) && !stopped; ++i) {
         struct trace trace;
-        enum status status = trace_open(&trace, names[i], inv->compositor, 0);
+        enum status status = trace_open(&trace, names[i], inv->compositor, false,
+                                        TRACE_DEFAULT_PAGES, 0, 64 * MIB);
         json_object_object_add(profiles, names[i], status_json(status, trace.error ? strerror(trace.error) : NULL));
         trace_close(&trace);
     }
     json_object_object_add(report, "deep_profiles", profiles);
+    json_object *system = json_object_new_object();
+    for (size_t i = 0; i < ARRAY_LEN(names) && !stopped; ++i) {
+        struct trace trace;
+        enum status status = trace_open(&trace, names[i], 0, true, TRACE_DEFAULT_PAGES, 0, 64 * MIB);
+        json_object_object_add(system, names[i], status_json(status, trace.error ? strerror(trace.error) : NULL));
+        trace_close(&trace);
+    }
+    json_object_object_add(report, "deep_profiles_system", system);
     json_object_object_add(report, "hardware", json_object_get(inv->hardware));
     json_object_object_add(report, "software", json_object_get(inv->software));
     json_object_object_add(report, "display", json_object_get(inv->display));
@@ -198,14 +224,46 @@ int main(int argc, char **argv)
     }
     struct options o = {.mode = LIGHT, .duration = 120 * NS_PER_SEC, .interval = NS_PER_SEC,
         .warmup = 60 * NS_PER_SEC, .cooldown = 30 * NS_PER_SEC, .memory = 384 * MIB,
-        .output_limit = 1024 * MIB, .repeat = 5, .scenario = "idle", .output = "./results"};
-    bool run = !strcmp(cmd, "run") || !strcmp(cmd, "baseline") || !strcmp(cmd, "calibrate");
+        .output_limit = 1024 * MIB, .repeat = 5, .resume_fd = -1,
+        .trace_bytes = TRACE_DEFAULT_BYTES, .trace_pages = TRACE_DEFAULT_PAGES, .scenario = "idle", .output = "./results"};
+    bool resume = !strcmp(cmd, "resume");
+    bool run = resume || !strcmp(cmd, "run") || !strcmp(cmd, "baseline") || !strcmp(cmd, "calibrate");
     bool diagnosing = !strcmp(cmd, "doctor");
     bool metrics = !strcmp(cmd, "list-metrics"), scenarios_cmd = !strcmp(cmd, "list-scenarios");
     if (!run && !diagnosing && !metrics && !scenarios_cmd) { usage(stderr); return 2; }
     if (!strcmp(cmd, "baseline") || !strcmp(cmd, "calibrate")) strcpy(o.scenario, "baseline");
     if (!strcmp(cmd, "calibrate")) o.calibration = CAL_CONTROL;
-    if (!command_options(&o, argc, argv)) { usage(stderr); return 2; }
+    if (resume) {
+        if (argc != 3 || !realpath(argv[2], o.resume)) { usage(stderr); return 2; }
+        o.resume_fd = open(o.resume, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (o.resume_fd < 0 || flock(o.resume_fd, LOCK_EX | LOCK_NB) < 0) {
+            perror("Блокировка каталога эксперимента");
+            return 1;
+        }
+        char plan[PATH_MAX];
+        struct stat st;
+        struct options resumed = o;
+        if (!append_path(plan, o.resume, "resume_options.json") || lstat(plan, &st) < 0 ||
+            !S_ISREG(st.st_mode)) return 2;
+        char *args[] = {argv[0], argv[1], "--config", plan};
+        if (!command_options(&resumed, (int)ARRAY_LEN(args), args)) return 2;
+        char kind[PATH_MAX];
+        if (!append_path(kind, o.resume, "resume_identity.json")) return 2;
+        json_object *identity = json_object_from_file(kind);
+        if (!identity || !json_object_is_type(identity, json_type_object)) {
+            json_object_put(identity);
+            return 2;
+        }
+        resumed.calibration = json_object_get_boolean(json_object_object_get(identity, "calibration"))
+                              ? CAL_CONTROL : CAL_NONE;
+        json_object_put(identity);
+        o = resumed;
+    } else if (!command_options(&o, argc, argv)) { usage(stderr); return 2; }
+    if (!o.workload_memory) o.workload_memory = (o.memory / (4 * MIB)) * MIB;
+    if (o.workload_memory >= o.memory - o.memory / 4) {
+        fputs("Лимит клиента поглощает бюджет процесса измерений\n", stderr);
+        return 2;
+    }
     if ((!strcmp(cmd, "baseline") && (o.all || strcmp(o.scenario, "baseline"))) ||
         (o.calibration && (o.all || o.mode == DEEP || strcmp(o.scenario, "baseline")))) {
         usage(stderr);
@@ -251,5 +309,6 @@ int main(int argc, char **argv)
         json_object_put(obj);
     } else result = benchmark_run(&o, &inventory);
     inventory_destroy(&inventory);
+    if (o.resume_fd >= 0) close(o.resume_fd);
     return stopped ? 128 + stopped : result;
 }

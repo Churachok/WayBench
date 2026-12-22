@@ -7,6 +7,17 @@
 
 struct utilization { unsigned gpu, memory; };
 struct memory_info { unsigned long long total, free, used; };
+struct memory_info_v2 {
+    unsigned version;
+    unsigned long long total, reserved, free, used;
+};
+
+bool nvml_allocated_vram(uint64_t total, uint64_t free_bytes, uint64_t reserved, uint64_t *allocated)
+{
+    if (free_bytes > total || reserved > total - free_bytes) return false;
+    *allocated = total - free_bytes - reserved;
+    return true;
+}
 
 struct nvml {
     void *lib, *device;
@@ -14,6 +25,7 @@ struct nvml {
     int (*shutdown)(void);
     int (*utilization)(void *, struct utilization *);
     int (*memory)(void *, struct memory_info *);
+    int (*memory_v2)(void *, struct memory_info_v2 *);
     int (*temperature)(void *, unsigned, unsigned *);
     int (*power)(void *, unsigned *);
 };
@@ -85,6 +97,7 @@ static void nv_init(struct collector *c)
     if (result != 0) goto api_error;
     symbol(api->lib, "nvmlDeviceGetUtilizationRates", &api->utilization, sizeof(api->utilization));
     symbol(api->lib, "nvmlDeviceGetMemoryInfo", &api->memory, sizeof(api->memory));
+    symbol(api->lib, "nvmlDeviceGetMemoryInfo_v2", &api->memory_v2, sizeof(api->memory_v2));
     symbol(api->lib, "nvmlDeviceGetTemperature", &api->temperature, sizeof(api->temperature));
     symbol(api->lib, "nvmlDeviceGetPowerUsage", &api->power, sizeof(api->power));
     return;
@@ -100,6 +113,34 @@ static void nv_reset(struct collector *c)
     c->last_sample = 0;
 }
 
+static void nv_sample_memory(const struct nvml *api, struct reading *out)
+{
+    if (api->memory_v2) {
+        struct memory_info_v2 v2 = {.version = (unsigned)sizeof(v2) | (2u << 24)};
+        enum status status = nv_status(api->memory_v2(api->device, &v2));
+        if (status != UNSUPPORTED) {
+            uint64_t allocated = 0;
+            out[2] = (struct reading){v2.total, status};
+            out[5] = (struct reading){v2.used, status};
+            out[6] = (struct reading){v2.reserved, status};
+            out[7] = (struct reading){v2.free, status};
+            if (status == AVAILABLE && !nvml_allocated_vram(v2.total, v2.free, v2.reserved, &allocated))
+                status = READ_ERROR;
+            out[1] = (struct reading){allocated, status};
+            return;
+        }
+    }
+    if (api->memory) {
+        struct memory_info v1 = {0};
+        enum status status = nv_status(api->memory(api->device, &v1));
+        out[2] = (struct reading){v1.total, status};
+        out[5] = (struct reading){v1.used, status};
+        out[7] = (struct reading){v1.free, status};
+        /* В старом ABI занятую память и резерв невозможно разделить. */
+        out[1].status = out[6].status = status == AVAILABLE ? UNSUPPORTED : status;
+    }
+}
+
 static void nv_sample(struct collector *c, struct run_sample *sample)
 {
     struct reading *out = sample->values + c->offset;
@@ -108,17 +149,12 @@ static void nv_sample(struct collector *c, struct run_sample *sample)
         out[i] = (struct reading){0, api ? UNSUPPORTED : (enum status)c->error};
     if (!api) return;
     struct utilization usage = {0};
-    struct memory_info memory = {0};
     unsigned temperature = 0, power = 0;
     if (api->utilization) {
         enum status status = nv_status(api->utilization(api->device, &usage));
         out[0] = (struct reading){usage.gpu, status};
     }
-    if (api->memory) {
-        enum status status = nv_status(api->memory(api->device, &memory));
-        out[1] = (struct reading){memory.used, status};
-        out[2] = (struct reading){memory.total, status};
-    }
+    nv_sample_memory(api, out);
     if (api->temperature) {
         enum status status = nv_status(api->temperature(api->device, 0, &temperature));
         out[3] = (struct reading){temperature, status};

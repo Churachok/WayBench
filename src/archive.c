@@ -27,7 +27,7 @@ static struct walk walk;
 
 static bool safe_relative(const char *path)
 {
-    if (!*path || *path == '/' || strlen(path) >= PATH_MAX) return false;
+    if (!path || !*path || *path == '/' || strlen(path) >= PATH_MAX) return false;
     while (*path) {
         size_t len = strcspn(path, "/");
         if (!len || (len == 1 && path[0] == '.') ||
@@ -81,6 +81,10 @@ static int visit(const char *path, const struct stat *st, int type, struct FTW *
     const char *relative = path + walk.root_len;
     if (*relative == '/') ++relative;
     if (!safe_relative(relative)) return 1;
+    const char *leaf = strrchr(relative, '/');
+    leaf = leaf ? leaf + 1 : relative;
+    const char *temporary = strstr(leaf, ".tmp.");
+    if (temporary && strlen(temporary + 5) == 6) return 0;
     if (!walk.archive && (!strcmp(relative, "checksums.sha256") ||
                           !strcmp(relative, "checksums.sha256.tmp"))) return 0;
     if ((uint64_t)st->st_size > walk.limit - walk.bytes) return 1;
@@ -111,7 +115,7 @@ static int visit(const char *path, const struct stat *st, int type, struct FTW *
 int make_manifest(const char *dir, uint64_t max_bytes)
 {
     json_object *manifest = json_object_new_object(), *files = json_object_new_array();
-    json_object_object_add(manifest, "format_version", json_object_new_int(1));
+    json_object_object_add(manifest, "format_version", json_object_new_int(WB_FORMAT_VERSION));
     json_object_object_add(manifest, "waybench_version", json_object_new_string(WB_VERSION));
     json_object_object_add(manifest, "files", files);
     json_object_object_add(manifest, "manifest", json_object_new_string("manifest.json"));
@@ -148,10 +152,16 @@ int make_manifest(const char *dir, uint64_t max_bytes)
 
 int make_archive(const char *path, uint64_t limit)
 {
-    char final[PATH_MAX], temporary[PATH_MAX];
+    char final[PATH_MAX];
     int n = snprintf(final, sizeof(final), "%s.tar.gz", path);
     if (n < 0 || (size_t)n >= sizeof(final)) return -1;
-    n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", final);
+    return make_archive_at(path, final, limit);
+}
+
+int make_archive_at(const char *path, const char *final, uint64_t limit)
+{
+    char temporary[PATH_MAX];
+    int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", final);
     if (n < 0 || (size_t)n >= sizeof(temporary)) return -1;
     int fd = mkstemp(temporary);
     if (fd < 0) return -1;
@@ -210,7 +220,7 @@ static bool check_list(json_object *actual, char *checksums)
         const char *path = line + HEX_SIZE + 2;
         json_object *value = NULL;
         if (!json_object_object_get_ex(actual, path, &value) ||
-            strcmp(json_object_get_string(value), line)) return false;
+            strcmp(json_object_get_string(json_object_object_get(value, "sha256")), line)) return false;
         json_object_object_del(actual, path);
         ++valid;
     }
@@ -229,17 +239,19 @@ static bool check_manifest(const char *text, json_object *actual)
     json_object *files = json_object_object_get(manifest, "files");
     json_object *seen = json_object_new_object();
     bool ok = seen && json_object_is_type(version, json_type_int) &&
-        json_object_get_int(version) == 1 && json_object_is_type(files, json_type_array) &&
+        (json_object_get_int(version) == 1 || json_object_get_int(version) == WB_FORMAT_VERSION) && json_object_is_type(files, json_type_array) &&
         json_object_array_length(files) + 1 == (size_t)json_object_object_length(actual);
     for (size_t i = 0; ok && i < json_object_array_length(files); ++i) {
         json_object *item = json_object_array_get_idx(files, i);
         json_object *path = json_object_object_get(item, "path");
         json_object *size = json_object_object_get(item, "bytes");
         const char *name = json_object_get_string(path);
+        json_object *record = name ? json_object_object_get(actual, name) : NULL;
         ok = json_object_is_type(path, json_type_string) && safe_relative(name) &&
              strcmp(name, "manifest.json") && json_object_object_get_ex(actual, name, NULL) &&
              !json_object_object_get_ex(seen, name, NULL) &&
-             json_object_is_type(size, json_type_int) && json_object_get_int64(size) >= 0;
+             json_object_is_type(size, json_type_int) && json_object_get_int64(size) >= 0 &&
+             json_object_get_uint64(size) == json_object_get_uint64(json_object_object_get(record, "bytes"));
         if (ok) json_object_object_add(seen, name, json_object_new_boolean(true));
     }
     json_object_put(seen);
@@ -280,7 +292,12 @@ int validate_archive(const char *path)
             ok = false;
             break;
         }
-        if (!is_checksum) json_object_object_add(actual, name, json_object_new_string(hex));
+        if (!is_checksum) {
+            json_object *record = json_object_new_object();
+            json_object_object_add(record, "sha256", json_object_new_string(hex));
+            json_object_object_add(record, "bytes", json_object_new_uint64((uint64_t)size));
+            json_object_object_add(actual, name, record);
+        }
     }
     if (ok) ok = archive_filter_code(ar, 0) == ARCHIVE_FILTER_GZIP && result == ARCHIVE_EOF &&
                  checksums && check_manifest(manifest, actual) && check_list(actual, checksums);

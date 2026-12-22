@@ -9,7 +9,8 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define WB_VERSION "0.1.0"
+#define WB_VERSION "0.2.0"
+#define WB_FORMAT_VERSION 2
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
 #define MIB UINT64_C(1048576)
@@ -26,11 +27,14 @@ struct options {
     enum mode mode;
     enum calibration calibration;
     uint64_t duration, interval, warmup, cooldown, memory, output_limit, inherited_address_limit;
-    unsigned repeat;
+    uint64_t workload_memory, trace_bytes, max_temp_mc;
+    unsigned repeat, trace_pages;
+    int resume_fd;
+    bool system_profile;
     pid_t pid;
     bool all;
     bool require_tty;
-    char scenario[48], profile[24], compositor[64], output[PATH_MAX];
+    char scenario[48], profile[24], compositor[64], output[PATH_MAX], resume[PATH_MAX];
 };
 
 struct reading {
@@ -63,6 +67,7 @@ bool parse_u64(const char *s, uint64_t *value);
 bool parse_i64(const char *s, int64_t *value);
 bool unit_signed(const char *unit);
 bool parse_scaled(const char *s, uint64_t *value, uint64_t default_scale);
+enum status read_counter(const char *text, const char *key, uint64_t scale, uint64_t *result);
 bool find_counter(const char *text, const char *key, uint64_t scale, uint64_t *result);
 bool parse_proc_stat(const char *text, uint64_t fields[50]);
 struct reading read_number(const char *path);
@@ -82,6 +87,8 @@ uint64_t address_limit(void);
 int guard_memory(uint64_t max_bytes, uint64_t inherited_limit);
 json_object *storage_info(const char *path, bool *allowed);
 int make_archive(const char *path, uint64_t limit);
+int make_archive_at(const char *path, const char *destination, uint64_t limit);
+int sync_directory(const char *path);
 int validate_archive(const char *path);
 int make_manifest(const char *dir, uint64_t max_bytes);
 

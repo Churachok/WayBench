@@ -33,7 +33,8 @@ OBJECTS := $(SOURCES:src/%.c=$(BUILD)/%.o) $(WL_CODE)
 .PHONY: all release minimal full debug test clean waybench
 all: waybench
 waybench: $(BUILD)/waybench
-	cp $< $@
+	install -m 0755 $< $(BUILD)/waybench.top
+	mv -f $(BUILD)/waybench.top $@
 release:
 	$(MAKE) VARIANT=release
 minimal:

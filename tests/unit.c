@@ -1,8 +1,10 @@
 #include "collector.h"
+#include "trace.h"
 
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/perf_event.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -67,12 +69,13 @@ static void collector_lifecycle(void)
     source->range = 100;
     field_add(&inv, source, "value", "energy_uj", "uJ", 1);
     field_add(&inv, source, "delta", "energy_delta_uj", "uJ", 1);
+    field_add(&inv, source, "wrap", "energy_wrap_or_reset", "bool", 1);
     sources_probe(&inv);
     assert(source->availability == AVAILABLE && source->fd == -1);
     source->ops->init(source);
     source->ops->reset(source);
     char scratch[256];
-    struct reading readings[2];
+    struct reading readings[3];
     struct run_sample point = {readings, scratch, sizeof(scratch), NS_PER_SEC, LIGHT};
     source->ops->sample(source, &point);
     assert(readings[0].status == AVAILABLE && readings[0].value == 92);
@@ -80,7 +83,13 @@ static void collector_lifecycle(void)
     assert(pwrite(fd, "10\n", 3, 0) == 3);
     point.timestamp += NS_PER_SEC;
     source->ops->sample(source, &point);
-    assert(readings[1].status == AVAILABLE && readings[1].value == 18);
+    assert(readings[1].status == TEMPORARILY_UNAVAILABLE);
+    assert(readings[2].status == AVAILABLE && readings[2].value == 1);
+    assert(pwrite(fd, "12\n", 3, 0) == 3);
+    point.timestamp += NS_PER_SEC;
+    source->ops->sample(source, &point);
+    assert(readings[1].status == AVAILABLE && readings[1].value == 2);
+    assert(readings[2].status == AVAILABLE && readings[2].value == 0);
     source->ops->destroy(source);
     assert(source->fd == -1);
     close(fd);
@@ -102,9 +111,49 @@ static void memory_and_time(void)
     assert(monotonic_ns() >= start + NS_PER_MS);
 }
 
+static void multiplexing_tests(void)
+{
+    uint64_t result;
+    assert(perf_scale(250, 100, 25, &result) && result == 1000);
+    assert(perf_scale(7, 3, 2, &result) && result == 10);
+    assert(perf_scale(UINT64_MAX, UINT64_MAX, UINT64_MAX, &result) && result == UINT64_MAX);
+    assert(!perf_scale(UINT64_MAX, 2, 1, &result));
+    assert(!perf_scale(10, 10, 0, &result));
+    assert(!perf_scale(10, 9, 10, &result));
+    assert(nvml_allocated_vram(12288, 9747, 361, &result) && result == 2180);
+    assert(!nvml_allocated_vram(8, 9, 0, &result));
+    assert(!nvml_allocated_vram(8, 7, 2, &result));
+    assert(read_counter("MemAvailable: bad\n", "MemAvailable", 1, &result) == READ_ERROR);
+    assert(read_counter("MemFree: 1 kB\n", "MemAvailable", 1, &result) == UNSUPPORTED);
+}
+
+static void bounded_trace_test(void)
+{
+    size_t page = sizeof(struct perf_event_mmap_page);
+    unsigned char *mapping = calloc(1, page + 128);
+    assert(mapping);
+    struct perf_event_mmap_page *meta = (void *)mapping;
+    struct perf_event_header headers[2] = {
+        {PERF_RECORD_SAMPLE, 0, sizeof(struct perf_event_header)},
+        {PERF_RECORD_SAMPLE, 0, sizeof(struct perf_event_header)},
+    };
+    memcpy(mapping + page, headers, sizeof(headers));
+    meta->data_head = sizeof(headers);
+    struct trace_ring ring = {.fd = -1, .mapping = mapping, .data_offset = page,
+                              .ring_size = 128, .started = true};
+    unsigned char saved[sizeof(struct perf_event_header)];
+    struct trace trace = {.rings = &ring, .ring_count = 1, .data = saved, .capacity = sizeof(saved)};
+    trace_drain(&trace);
+    assert(trace.used == sizeof(saved) && trace.samples == 2);
+    assert(trace.prefix_only && trace.dropped_records == 1 && meta->data_tail == meta->data_head);
+    free(mapping);
+}
+
 int main(void)
 {
     counter_tests();
+    multiplexing_tests();
+    bounded_trace_test();
     recorded_stat();
     fdinfo_fixtures();
     collector_lifecycle();

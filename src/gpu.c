@@ -228,6 +228,9 @@ static void driver_metrics(struct inventory *inv, json_object *gpu)
         field_add(inv, c, "total", "vram_total_bytes", "bytes", 1);
         field_add(inv, c, "temperature", "temperature_celsius", "C", 1);
         field_add(inv, c, "power", "power_mw", "mW", 1);
+        field_add(inv, c, "driver_used", "vram_driver_reported_used_bytes", "bytes", 1);
+        field_add(inv, c, "reserved", "vram_reserved_bytes", "bytes", 1);
+        field_add(inv, c, "free", "vram_free_bytes", "bytes", 1);
     }
 }
 

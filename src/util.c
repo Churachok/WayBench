@@ -53,6 +53,7 @@ bool append_path(char out[PATH_MAX], const char *base, const char *tail)
 
 ssize_t read_fd_text(int fd, char *out, size_t size)
 {
+    if (!size) { errno = EINVAL; return -1; }
     size_t used = 0;
     while (used < size - 1) {
         ssize_t n = pread(fd, out + used, size - used - 1, (off_t)used);
@@ -149,7 +150,7 @@ bool parse_scaled(const char *s, uint64_t *value, uint64_t scale)
     return true;
 }
 
-bool find_counter(const char *text, const char *key, uint64_t scale, uint64_t *result)
+enum status read_counter(const char *text, const char *key, uint64_t scale, uint64_t *result)
 {
     size_t key_len = strlen(key);
     while (*text) {
@@ -159,15 +160,20 @@ bool find_counter(const char *text, const char *key, uint64_t scale, uint64_t *r
             (text[key_len] == ':' || isspace((unsigned char)text[key_len]))) {
             size_t n = len - key_len - 1;
             char token[128];
-            if (n >= sizeof(token)) return false;
+            if (n >= sizeof(token)) return READ_ERROR;
             memcpy(token, text + key_len + 1, n);
             token[n] = 0;
-            return parse_scaled(token, result, scale);
+            return parse_scaled(token, result, scale) ? AVAILABLE : READ_ERROR;
         }
         if (!end) break;
         text = end + 1;
     }
-    return false;
+    return UNSUPPORTED;
+}
+
+bool find_counter(const char *text, const char *key, uint64_t scale, uint64_t *result)
+{
+    return read_counter(text, key, scale, result) == AVAILABLE;
 }
 
 bool parse_proc_stat(const char *text, uint64_t fields[50])
@@ -177,6 +183,8 @@ bool parse_proc_stat(const char *text, uint64_t fields[50])
         return false;
     const char *s = end_name + 4;
     for (size_t i = 0; i < 50; ++i) {
+        while (*s == ' ' || *s == '\t') ++s;
+        if (!*s || *s == '\n') return i >= 21;
         char *end;
         errno = 0;
         if (*s == '-') {
@@ -186,7 +194,7 @@ bool parse_proc_stat(const char *text, uint64_t fields[50])
             fields[i] = strtoull(s, &end, 10);
         }
         if (s == end || errno || (*end && !isspace((unsigned char)*end)))
-            return i >= 21;
+            return false;
         s = end;
     }
     return true;
@@ -238,9 +246,9 @@ void install_signals(void)
 static struct reading counter_at(const char *text, const char *key, enum status fallback)
 {
     uint64_t value;
-    if (fallback == AVAILABLE && find_counter(text, key, 1, &value))
-        return (struct reading){value, AVAILABLE};
-    return (struct reading){0, fallback == AVAILABLE ? UNSUPPORTED : fallback};
+    if (fallback != AVAILABLE) return (struct reading){0, fallback};
+    enum status parsed = read_counter(text, key, 1, &value);
+    return (struct reading){parsed == AVAILABLE ? value : 0, parsed};
 }
 
 void memory_snapshot(pid_t pid, struct process_memory *out)
@@ -266,9 +274,11 @@ void memory_snapshot(pid_t pid, struct process_memory *out)
     out->pss = counter_at(text, "Pss", s);
     struct reading clean = counter_at(text, "Private_Clean", s);
     struct reading dirty = counter_at(text, "Private_Dirty", s);
-    out->uss = clean.status == AVAILABLE && dirty.status == AVAILABLE
+    out->uss = clean.status == AVAILABLE && dirty.status == AVAILABLE &&
+        clean.value <= UINT64_MAX - dirty.value
         ? (struct reading){clean.value + dirty.value, AVAILABLE}
-        : (struct reading){0, clean.status != AVAILABLE ? clean.status : dirty.status};
+        : (struct reading){0, clean.status != AVAILABLE ? clean.status :
+                           dirty.status != AVAILABLE ? dirty.status : READ_ERROR};
     out->fds = (struct reading){0, s};
     int fd = dir < 0 ? -1 : openat(dir, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     int fd_error = dir < 0 ? open_error : errno;
@@ -343,9 +353,9 @@ int write_json(const char *dir, const char *name, json_object *obj)
 {
     char path[PATH_MAX], temporary[PATH_MAX];
     if (!obj || !append_path(path, dir, name)) return -1;
-    int n = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
     if (n < 0 || (size_t)n >= sizeof(temporary)) return -1;
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = mkostemp(temporary, O_CLOEXEC);
     if (fd < 0) return -1;
     FILE *file = fdopen(fd, "w");
     if (!file) {
@@ -356,9 +366,20 @@ int write_json(const char *dir, const char *name, json_object *obj)
     const char *json = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PRETTY);
     bool ok = json && fprintf(file, "%s\n", json) >= 0 && fflush(file) == 0 && fsync(fd) == 0;
     if (fclose(file) != 0) ok = false;
-    if (ok && rename(temporary, path) == 0) return 0;
+    if (ok && rename(temporary, path) == 0) return sync_directory(dir);
     unlink(temporary);
     return -1;
+}
+
+int sync_directory(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int result = fsync(fd);
+    int error = errno;
+    close(fd);
+    errno = error;
+    return result;
 }
 
 bool get_process_identity(pid_t pid, uint64_t *start, char name[NAME_LEN])
@@ -405,7 +426,8 @@ json_object *status_json(enum status s, const char *reason)
 void *grow_array(void *old, size_t *capacity, size_t element_size, size_t needed)
 {
     if (needed <= *capacity) return old;
-    size_t next = *capacity ? *capacity * 2 : 8;
+    if (!element_size || needed > SIZE_MAX / element_size) return NULL;
+    size_t next = *capacity > SIZE_MAX / 2 ? needed : *capacity ? *capacity * 2 : 8;
     if (next < needed) next = needed;
     if (next > SIZE_MAX / element_size) return NULL;
     void *new = realloc(old, next * element_size);
@@ -431,6 +453,13 @@ int guard_memory(uint64_t max_bytes, uint64_t inherited_limit)
     if (max_bytes > inherited_limit) max_bytes = inherited_limit;
     struct rlimit limit;
     if (!max_bytes || getrlimit(RLIMIT_AS, &limit) < 0) return -1;
+    char text[8192];
+    uint64_t size;
+    if (read_at_text(AT_FDCWD, "/proc/self/status", text, sizeof(text)) >= 0 &&
+        find_counter(text, "VmSize", 1, &size) && size >= max_bytes) {
+        errno = ENOMEM;
+        return -1;
+    }
     limit.rlim_cur = limit.rlim_max == RLIM_INFINITY || max_bytes <= (uint64_t)limit.rlim_max ?
                      (rlim_t)max_bytes : limit.rlim_max;
     return setrlimit(RLIMIT_AS, &limit);

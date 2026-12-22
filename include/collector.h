@@ -76,7 +76,12 @@ enum status scenario_status(const struct inventory *, const struct scenario *,
                             const char **reason);
 const char *category(const struct collector *);
 int perf_open(uint32_t type, uint64_t config, pid_t pid, int cpu, bool disabled);
+struct perf_root { pid_t tid; uint64_t start; };
+struct perf_root *perf_tasks(pid_t pid, size_t *count);
+bool perf_scale(uint64_t raw, uint64_t enabled, uint64_t running, uint64_t *result);
 extern const struct collector_ops perf_ops;
+#define WB_NVML_FIELDS 8
+bool nvml_allocated_vram(uint64_t total, uint64_t free_bytes, uint64_t reserved, uint64_t *allocated);
 extern const struct collector_ops nvml_ops;
 
 #endif

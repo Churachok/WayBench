@@ -86,7 +86,7 @@ static void cpu_values(const char *text, struct collector *c, struct reading *ou
                 line = next ? next + 1 : "";
                 break;
             }
-            if (i > 0) {
+            if (strcmp(c->fields[i].key, "cpu")) {
                 char *end;
                 long current = strtol(line + 3, &end, 10);
                 if (end != line + 3 && current > strtol(c->fields[i].key + 3, NULL, 10))
@@ -124,7 +124,7 @@ static void process_values(const char *text, struct collector *c, struct reading
     }
     for (size_t i = 0; i < c->count; ++i) {
         size_t index = (size_t)strtoul(c->fields[i].key, NULL, 10) - 4;
-        if (index >= ARRAY_LEN(raw) || raw[index] > UINT64_MAX / c->fields[i].scale)
+        if (index >= ARRAY_LEN(raw) || !c->fields[i].scale || raw[index] > UINT64_MAX / c->fields[i].scale)
             out[i].status = READ_ERROR;
         else out[i] = (struct reading){raw[index] * c->fields[i].scale, AVAILABLE};
     }
@@ -143,6 +143,7 @@ static void psi_values(const char *text, struct collector *c, struct reading *ou
         const char *end = strchr(line, '\n');
         const char *total = strstr(line, " total=");
         if (!total || (end && total > end)) continue;
+        if (!isdigit((unsigned char)total[7])) { out[i].status = READ_ERROR; continue; }
         char *end_value;
         errno = 0;
         uint64_t v = strtoull(total + 7, &end_value, 10);
@@ -154,24 +155,38 @@ static void psi_values(const char *text, struct collector *c, struct reading *ou
 
 static void numeric_values(const char *text, struct collector *c, struct reading *out)
 {
-    uint64_t v;
+    uint64_t v = 0;
     int64_t signed_value;
-    if ((unit_signed(c->fields[0].unit) && parse_i64(text, &signed_value) &&
-         (v = (uint64_t)signed_value, true)) ||
-        parse_scaled(text, &v, c->fields[0].scale)) {
+    bool valid;
+    if (unit_signed(c->fields[0].unit)) {
+        valid = parse_i64(text, &signed_value);
+        if (valid) v = (uint64_t)signed_value;
+    } else valid = parse_scaled(text, &v, c->fields[0].scale);
+    if (valid) {
         out[0] = (struct reading){v, AVAILABLE};
         if (c->count > 1) {
             out[1].status = NOT_TESTED;
-            if (c->last_sample && v < c->history[0] && (!c->range || c->history[0] > c->range))
-                out[1].status = READ_ERROR;
-            else if (c->last_sample && c->last_sample < c->history[1]) {
-                uint64_t delta = v >= c->history[0] ? v - c->history[0]
-                    : c->range - c->history[0] + v;
-                out[1] = (struct reading){delta, AVAILABLE};
-            }
+            if (c->history[2] && c->history[2] < c->history[1]) {
+                uint64_t previous = c->history[0];
+                if (c->range && (previous > c->range || v > c->range))
+                    out[1].status = READ_ERROR;
+                else if (v >= previous)
+                    out[1] = (struct reading){v - previous, AVAILABLE};
+                else if (c->range)
+                    out[1].status = TEMPORARILY_UNAVAILABLE;
+                else
+                    out[1].status = READ_ERROR;
+                if (c->count > 2)
+                    out[2] = (struct reading){v < previous && c->range && previous <= c->range &&
+                                              v <= c->range, AVAILABLE};
+            } else if (c->count > 2) out[2].status = NOT_TESTED;
             c->history[0] = v;
+            c->history[2] = c->history[1];
         }
-    } else fill(out, c->count, READ_ERROR);
+    } else {
+        c->history[2] = 0;
+        fill(out, c->count, READ_ERROR);
+    }
 }
 
 static void file_init(struct collector *c)
@@ -207,6 +222,7 @@ static void file_sample(struct collector *c, struct run_sample *sample)
         int error = c->fd < 0 ? c->error : errno;
         fill(out, c->count, status_errno(error, c->availability == AVAILABLE || c->pid > 0));
         c->last_sample = sample->timestamp;
+        c->history[2] = 0;
         return;
     }
     fill(out, c->count, UNSUPPORTED);
@@ -232,14 +248,12 @@ static void file_sample(struct collector *c, struct run_sample *sample)
             break;
         }
         for (size_t i = 0; i < c->count; ++i)
-            if (find_counter(text, c->fields[i].key, c->fields[i].scale, &out[i].value))
-                out[i].status = AVAILABLE;
+            out[i].status = read_counter(text, c->fields[i].key, c->fields[i].scale, &out[i].value);
         break;
     }
     case KEY_VALUE:
         for (size_t i = 0; i < c->count; ++i)
-            if (find_counter(text, c->fields[i].key, c->fields[i].scale, &out[i].value))
-                out[i].status = AVAILABLE;
+            out[i].status = read_counter(text, c->fields[i].key, c->fields[i].scale, &out[i].value);
         break;
     case PERF:
     case NVML:
@@ -264,15 +278,15 @@ static void file_probe(struct collector *c, struct run_sample *sample)
     else if (error) snprintf(c->reason, sizeof(c->reason), "%s", strerror(error));
     else if (c->availability != AVAILABLE)
         snprintf(c->reason, sizeof(c->reason), "Интерфейс не вернул ожидаемые поля");
-    if (c->parser == NUMERIC && c->count > 1 && readings[0].status == AVAILABLE)
-        readings[1].status = AVAILABLE;
+    if (c->parser == NUMERIC && readings[0].status == AVAILABLE)
+        for (size_t i = 1; i < c->count; ++i) readings[i].status = AVAILABLE;
 }
 
 static void isolated_probe(struct collector *c, struct run_sample *sample,
                            uint64_t budget, uint64_t ambient)
 {
     struct message {
-        struct reading values[5];
+        struct reading values[WB_NVML_FIELDS];
         enum status status;
         char reason[160];
     } message = {0};
@@ -313,6 +327,7 @@ failed:
 void sources_probe(struct inventory *inv)
 {
     if (inv->failed) return;
+    inv->metrics = 0;
     for (size_t i = 0; i < inv->count; ++i) {
         inv->sources[i].offset = inv->metrics;
         inv->metrics += inv->sources[i].count;

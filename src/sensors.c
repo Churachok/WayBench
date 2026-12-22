@@ -40,6 +40,7 @@ static enum status discover_power(struct inventory *inv)
         c->range = limit.status == AVAILABLE ? limit.value : 0;
         field_add(inv, c, "value", "energy_uj", "uJ", 1);
         field_add(inv, c, "delta", "energy_delta_uj", "uJ", 1);
+        field_add(inv, c, "wrap_or_reset", "energy_wrap_or_reset", "bool", 1);
     }
     closedir(dir);
     return found ? NOT_TESTED : UNSUPPORTED;

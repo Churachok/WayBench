@@ -60,6 +60,8 @@ struct session {
     struct wl_shm *shm;
     struct xdg_wm_base *shell;
     bool xrgb, synced;
+    struct wl_output **outputs;
+    size_t output_count, output_capacity;
 };
 
 static void ping(void *data, struct xdg_wm_base *shell, uint32_t serial)
@@ -76,6 +78,64 @@ static void shm_format(void *data, struct wl_shm *shm, uint32_t format)
 }
 static const struct wl_shm_listener shm_listener = {.format = shm_format};
 
+static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y,
+                            int32_t width, int32_t height, int32_t subpixel, const char *make,
+                            const char *model, int32_t transform)
+{
+    (void)output;
+    (void)subpixel;
+    json_object *obj = data;
+    json_object_object_add(obj, "x", json_object_new_int(x));
+    json_object_object_add(obj, "y", json_object_new_int(y));
+    json_object_object_add(obj, "width_mm", json_object_new_int(width));
+    json_object_object_add(obj, "height_mm", json_object_new_int(height));
+    json_object_object_add(obj, "make", json_object_new_string(make));
+    json_object_object_add(obj, "model", json_object_new_string(model));
+    json_object_object_add(obj, "transform", json_object_new_int(transform));
+}
+
+static void output_mode(void *data, struct wl_output *output, uint32_t flags,
+                        int32_t width, int32_t height, int32_t refresh)
+{
+    (void)output;
+    if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
+    json_object *obj = data;
+    json_object_object_add(obj, "width_px", json_object_new_int(width));
+    json_object_object_add(obj, "height_px", json_object_new_int(height));
+    json_object_object_add(obj, "refresh_millihz", json_object_new_int(refresh));
+}
+
+static void output_done(void *data, struct wl_output *output)
+{
+    (void)data;
+    (void)output;
+}
+
+static void output_scale(void *data, struct wl_output *output, int32_t scale)
+{
+    (void)output;
+    json_object_object_add(data, "integer_scale", json_object_new_int(scale));
+}
+
+static const struct wl_output_listener output_listener = {
+    .geometry = output_geometry, .mode = output_mode, .done = output_done, .scale = output_scale
+};
+
+static void register_output(struct session *s, struct wl_registry *registry, uint32_t name, uint32_t version)
+{
+    struct wl_output **next = grow_array(s->outputs, &s->output_capacity, sizeof(*next), s->output_count + 1);
+    if (!next) return;
+    s->outputs = next;
+    struct wl_output *output = wl_registry_bind(registry, name, &wl_output_interface, version < 2 ? version : 2);
+    if (!output) return;
+    s->outputs[s->output_count++] = output;
+    json_object *obj = json_object_new_object();
+    json_object_object_add(obj, "source", json_object_new_string("wl_output"));
+    json_object_object_add(obj, "registry_id", json_object_new_uint64(name));
+    json_object_array_add(s->inventory->display, obj);
+    wl_output_add_listener(output, &output_listener, obj);
+}
+
 static void global(void *data, struct wl_registry *registry, uint32_t name,
                    const char *interface, uint32_t version)
 {
@@ -85,6 +145,7 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
         json_object_object_add(p, "interface", json_object_new_string(interface));
         json_object_object_add(p, "version", json_object_new_uint64(version));
         json_object_array_add(s->inventory->wayland, p);
+        if (!strcmp(interface, "wl_output")) register_output(s, registry, name, version);
     }
     if (!s->compositor && !strcmp(interface, "wl_compositor"))
         s->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 1);
@@ -180,6 +241,8 @@ static void end_session(struct session *s)
     if (s->shell) xdg_wm_base_destroy(s->shell);
     if (s->shm) wl_shm_destroy(s->shm);
     if (s->compositor) wl_compositor_destroy(s->compositor);
+    for (size_t i = 0; i < s->output_count; ++i) wl_output_destroy(s->outputs[i]);
+    free(s->outputs);
     if (s->registry) wl_registry_destroy(s->registry);
     if (s->display) {
         wl_display_flush(s->display);
@@ -196,6 +259,7 @@ struct window {
     struct workload_report *report;
     bool configured, closed, fullscreen, fullscreen_configured;
     unsigned width, height;
+    uint64_t attached_bytes;
 };
 
 static void configured(void *data, struct xdg_surface *surface, uint32_t serial)
@@ -253,7 +317,7 @@ static int commit_frame(struct session *s, struct window *w, unsigned width, uns
                         uint64_t limit)
 {
     uint64_t size = (uint64_t)width * height * 4;
-    if (!size || size > limit || size > INT_MAX) { errno = ENOMEM; return -1; }
+    if (!size || w->attached_bytes > limit || size > limit - w->attached_bytes || size > INT_MAX) { errno = ENOMEM; return -1; }
     int fd = memfd_create("waybench-shm", MFD_CLOEXEC);
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)size) < 0) { close(fd); return -1; }
@@ -274,6 +338,7 @@ static int commit_frame(struct session *s, struct window *w, unsigned width, uns
     if (w->buffer) wl_buffer_destroy(w->buffer);
     if (w->frame) wl_callback_destroy(w->frame);
     w->buffer = buffer;
+    w->attached_bytes = size;
     wl_surface_attach(w->surface, w->buffer, 0, 0);
     wl_surface_damage(w->surface, 0, 0, (int32_t)width, (int32_t)height);
     w->frame = wl_surface_frame(w->surface);
