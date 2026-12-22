@@ -1,0 +1,6 @@
+drm-driver: xe
+drm-client-id: 12
+drm-pdev: 0000:03:00.0
+drm-cycles-rcs: 6547224
+drm-total-cycles-rcs: 26000000
+drm-resident-vram0: 12 MiB

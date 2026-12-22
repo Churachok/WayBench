@@ -1,0 +1,12 @@
+{
+  "mode": "light",
+  "scenario": "idle",
+  "duration": 120,
+  "interval": 1000,
+  "warmup": 60,
+  "cooldown": 30,
+  "repeat": 5,
+  "memory-mib": 384,
+  "max-output-mib": 1024,
+  "output": "./results"
+}

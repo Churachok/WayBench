@@ -1,0 +1,4 @@
+drm-driver: nouveau
+drm-client-id: 12
+drm-pdev: 0000:01:00.0
+drm-resident-vram: 2 KiB

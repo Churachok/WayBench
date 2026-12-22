@@ -1,0 +1,6 @@
+drm-driver: i915
+drm-client-id: 12
+drm-pdev: 0000:00:02.0
+drm-engine-render: 2543865 ns
+drm-engine-capacity-render: 1
+drm-memory-system: 12344 KiB
